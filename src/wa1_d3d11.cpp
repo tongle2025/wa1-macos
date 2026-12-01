@@ -291,6 +291,30 @@ struct D3D11State {
     U32 present_count = 0;
     U32 draw_calls = 0;
 
+    // OpenGL driver state cache to eliminate redundant state switches across 300+ draws/frame
+    bool gl_cache_valid = false;
+    GLint gl_vp[4] = {-1, -1, -1, -1};
+    bool gl_scissor_en = false;
+    GLint gl_scissor[4] = {-1, -1, -1, -1};
+    bool gl_cull_en = false;
+    GLenum gl_cull_face = 0;
+    GLenum gl_front_face = 0;
+    bool gl_depth_en = false;
+    GLboolean gl_depth_write = GL_FALSE;
+    GLenum gl_depth_func = 0;
+    bool gl_blend_en = false;
+    GLenum gl_blend_src = 0, gl_blend_dst = 0, gl_blend_src_a = 0, gl_blend_dst_a = 0;
+    GLenum gl_blend_op = 0, gl_blend_op_a = 0;
+    float gl_blend_color[4] = {-1.f, -1.f, -1.f, -1.f};
+    U32 gl_color_mask = 0xFFFFFFFFu;
+    int gl_active_unit = -1;
+    GLuint gl_bound_tex[3] = {~0u, ~0u, ~0u};
+    U32 gl_attrib_mask = 0;
+
+    void invalidate_tex_cache() {
+        gl_bound_tex[0] = gl_bound_tex[1] = gl_bound_tex[2] = ~0u;
+    }
+
     void init_gl(U32 w, U32 h) {
         if (gl_ready) return;
         auto& hs = host();
@@ -332,6 +356,11 @@ struct D3D11State {
 
         glGenVertexArrays(1, &default_vao);
         glBindVertexArray(default_vao);
+        // Set default values for unbound generic vertex attributes once
+        glVertexAttrib4f(0, 0.f, 0.f, 0.f, 1.f);
+        glVertexAttrib3f(1, 0.f, 0.f, 1.f);
+        glVertexAttrib4f(2, 1.f, 1.f, 1.f, 1.f);
+        glVertexAttrib2f(3, 0.f, 0.f);
 
         glGenTextures(1, &white_tex);
         glBindTexture(GL_TEXTURE_2D, white_tex);
@@ -476,6 +505,7 @@ struct D3D11State {
         }
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glBindTexture(GL_TEXTURE_2D, 0);
+        invalidate_tex_cache();
     }
 
     void upload_buffer(ComObj* obj, bool force_gl = false) {
@@ -544,80 +574,123 @@ struct D3D11State {
         bind_render_target(is_bb, rt_w, rt_h);
 
         auto& hs = host();
+        GLint vx, vy, vw, vh;
         if (is_bb) {
             // Map D3D viewport (0..logical_w, 0..logical_h) into Retina letterbox rect
             float sx = float(hs.render_w) / float(std::max(1, hs.logical_w));
             float sy = float(hs.render_h) / float(std::max(1, hs.logical_h));
-            GLint gx = hs.render_x + GLint(std::lround(vp_x * sx));
-            GLint gw = GLint(std::lround(vp_w * sx));
-            GLint gh = GLint(std::lround(vp_h * sy));
-            GLint gy = hs.render_y + hs.render_h - GLint(std::lround((vp_y + vp_h) * sy));
-            glViewport(gx, gy, std::max(1, gw), std::max(1, gh));
+            vx = hs.render_x + GLint(std::lround(vp_x * sx));
+            vw = std::max(1, GLint(std::lround(vp_w * sx)));
+            vh = std::max(1, GLint(std::lround(vp_h * sy)));
+            vy = hs.render_y + hs.render_h - GLint(std::lround((vp_y + vp_h) * sy));
         } else {
             // FBO is rendered with u_flip_y = -1 (top of D3D at y=0 of FBO)
-            glViewport(GLint(vp_x), GLint(vp_y), std::max(1, GLint(vp_w)), std::max(1, GLint(vp_h)));
+            vx = GLint(vp_x);
+            vy = GLint(vp_y);
+            vw = std::max(1, GLint(vp_w));
+            vh = std::max(1, GLint(vp_h));
+        }
+        if (!gl_cache_valid || gl_vp[0] != vx || gl_vp[1] != vy || gl_vp[2] != vw || gl_vp[3] != vh) {
+            glViewport(vx, vy, vw, vh);
+            gl_vp[0] = vx; gl_vp[1] = vy; gl_vp[2] = vw; gl_vp[3] = vh;
         }
 
         // Rasterizer state & scissor
         auto rast = find_obj(cur_raster);
-        if (rast && rast->raster.scissor_enable && has_scissor) {
-            glEnable(GL_SCISSOR_TEST);
+        const bool want_scissor = (rast && rast->raster.scissor_enable && has_scissor);
+        if (!gl_cache_valid || gl_scissor_en != want_scissor) {
+            if (want_scissor) glEnable(GL_SCISSOR_TEST);
+            else glDisable(GL_SCISSOR_TEST);
+            gl_scissor_en = want_scissor;
+        }
+        if (want_scissor) {
+            GLint sx0, sy0, sw, sh;
             if (is_bb) {
                 float sx = float(hs.render_w) / float(std::max(1, hs.logical_w));
                 float sy = float(hs.render_h) / float(std::max(1, hs.logical_h));
-                GLint sx0 = hs.render_x + GLint(std::lround(sc_left * sx));
-                GLint sw = GLint(std::lround((sc_right - sc_left) * sx));
-                GLint sh = GLint(std::lround((sc_bottom - sc_top) * sy));
-                GLint sy0 = hs.render_y + hs.render_h - GLint(std::lround(sc_bottom * sy));
-                glScissor(sx0, sy0, std::max(0, sw), std::max(0, sh));
+                sx0 = hs.render_x + GLint(std::lround(sc_left * sx));
+                sw = std::max(0, GLint(std::lround((sc_right - sc_left) * sx)));
+                sh = std::max(0, GLint(std::lround((sc_bottom - sc_top) * sy)));
+                sy0 = hs.render_y + hs.render_h - GLint(std::lround(sc_bottom * sy));
             } else {
-                glScissor(sc_left, sc_top, std::max(0, sc_right - sc_left), std::max(0, sc_bottom - sc_top));
+                sx0 = sc_left; sy0 = sc_top;
+                sw = std::max(0, sc_right - sc_left);
+                sh = std::max(0, sc_bottom - sc_top);
             }
-        } else {
-            glDisable(GL_SCISSOR_TEST);
+            if (!gl_cache_valid || gl_scissor[0] != sx0 || gl_scissor[1] != sy0 || gl_scissor[2] != sw || gl_scissor[3] != sh) {
+                glScissor(sx0, sy0, sw, sh);
+                gl_scissor[0] = sx0; gl_scissor[1] = sy0; gl_scissor[2] = sw; gl_scissor[3] = sh;
+            }
         }
 
-        if (rast && rast->raster.cull_mode != 1) {
-            glEnable(GL_CULL_FACE);
-            glCullFace(rast->raster.cull_mode == 2 ? GL_FRONT : GL_BACK);
+        const bool want_cull = (rast && rast->raster.cull_mode != 1);
+        if (!gl_cache_valid || gl_cull_en != want_cull) {
+            if (want_cull) glEnable(GL_CULL_FACE);
+            else glDisable(GL_CULL_FACE);
+            gl_cull_en = want_cull;
+        }
+        if (want_cull) {
+            const GLenum cf = (rast->raster.cull_mode == 2) ? GL_FRONT : GL_BACK;
             bool ccw = rast->raster.front_ccw;
             if (!is_bb) ccw = !ccw; // flipped Y reverses winding
-            glFrontFace(ccw ? GL_CCW : GL_CW);
-        } else {
-            glDisable(GL_CULL_FACE);
+            const GLenum ff = ccw ? GL_CCW : GL_CW;
+            if (!gl_cache_valid || gl_cull_face != cf) { glCullFace(cf); gl_cull_face = cf; }
+            if (!gl_cache_valid || gl_front_face != ff) { glFrontFace(ff); gl_front_face = ff; }
         }
 
         // Depth state
         auto ds = find_obj(cur_depth);
-        if (ds && ds->depth.depth_enable && !is_bb && cur_dsv) {
-            glEnable(GL_DEPTH_TEST);
-            glDepthMask(ds->depth.depth_write ? GL_TRUE : GL_FALSE);
-            glDepthFunc(d3d_cmp_to_gl(ds->depth.depth_func));
-        } else {
-            glDisable(GL_DEPTH_TEST);
-            glDepthMask(GL_FALSE);
+        const bool want_depth = (ds && ds->depth.depth_enable && !is_bb && cur_dsv);
+        const GLboolean want_dw = (want_depth && ds->depth.depth_write) ? GL_TRUE : GL_FALSE;
+        if (!gl_cache_valid || gl_depth_en != want_depth) {
+            if (want_depth) glEnable(GL_DEPTH_TEST);
+            else glDisable(GL_DEPTH_TEST);
+            gl_depth_en = want_depth;
+        }
+        if (!gl_cache_valid || gl_depth_write != want_dw) {
+            glDepthMask(want_dw);
+            gl_depth_write = want_dw;
+        }
+        if (want_depth) {
+            const GLenum df = d3d_cmp_to_gl(ds->depth.depth_func);
+            if (!gl_cache_valid || gl_depth_func != df) { glDepthFunc(df); gl_depth_func = df; }
         }
 
         // Blend state
         auto bs = find_obj(cur_blend);
-        if (bs && bs->blend.enabled) {
-            glEnable(GL_BLEND);
-            glBlendFuncSeparate(d3d_blend_to_gl(bs->blend.src_blend),
-                                d3d_blend_to_gl(bs->blend.dst_blend),
-                                d3d_blend_to_gl(bs->blend.src_alpha),
-                                d3d_blend_to_gl(bs->blend.dst_alpha));
-            glBlendEquationSeparate(d3d_blend_op_to_gl(bs->blend.blend_op),
-                                    d3d_blend_op_to_gl(bs->blend.alpha_op));
-            glBlendColor(cur_blend_factor[0], cur_blend_factor[1], cur_blend_factor[2], cur_blend_factor[3]);
-        } else {
-            glDisable(GL_BLEND);
+        const bool want_blend = (bs && bs->blend.enabled);
+        if (!gl_cache_valid || gl_blend_en != want_blend) {
+            if (want_blend) glEnable(GL_BLEND);
+            else glDisable(GL_BLEND);
+            gl_blend_en = want_blend;
         }
-        if (bs) {
-            U32 m = bs->blend.write_mask;
-            glColorMask((m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
-        } else {
-            glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+        if (want_blend) {
+            const GLenum sb = d3d_blend_to_gl(bs->blend.src_blend);
+            const GLenum db = d3d_blend_to_gl(bs->blend.dst_blend);
+            const GLenum sa = d3d_blend_to_gl(bs->blend.src_alpha);
+            const GLenum da = d3d_blend_to_gl(bs->blend.dst_alpha);
+            if (!gl_cache_valid || gl_blend_src != sb || gl_blend_dst != db || gl_blend_src_a != sa || gl_blend_dst_a != da) {
+                glBlendFuncSeparate(sb, db, sa, da);
+                gl_blend_src = sb; gl_blend_dst = db; gl_blend_src_a = sa; gl_blend_dst_a = da;
+            }
+            const GLenum bo = d3d_blend_op_to_gl(bs->blend.blend_op);
+            const GLenum ao = d3d_blend_op_to_gl(bs->blend.alpha_op);
+            if (!gl_cache_valid || gl_blend_op != bo || gl_blend_op_a != ao) {
+                glBlendEquationSeparate(bo, ao);
+                gl_blend_op = bo; gl_blend_op_a = ao;
+            }
+            if (!gl_cache_valid || gl_blend_color[0] != cur_blend_factor[0] || gl_blend_color[1] != cur_blend_factor[1] ||
+                gl_blend_color[2] != cur_blend_factor[2] || gl_blend_color[3] != cur_blend_factor[3]) {
+                glBlendColor(cur_blend_factor[0], cur_blend_factor[1], cur_blend_factor[2], cur_blend_factor[3]);
+                std::memcpy(gl_blend_color, cur_blend_factor, sizeof(gl_blend_color));
+            }
         }
+        const U32 want_cm = bs ? (bs->blend.write_mask & 0xFu) : 0xFu;
+        if (!gl_cache_valid || gl_color_mask != want_cm) {
+            glColorMask((want_cm & 1) != 0, (want_cm & 2) != 0, (want_cm & 4) != 0, (want_cm & 8) != 0);
+            gl_color_mask = want_cm;
+        }
+        gl_cache_valid = true;
 
         if (bound_prog != pe->prog) {
             glUseProgram(pe->prog);
@@ -648,9 +721,8 @@ struct D3D11State {
             glUniform4fv(pe->loc_ps_sb, 4, tmp);
         }
 
-        // Bind PS textures 0..2
+        // Bind PS textures 0..2 (skip redundant glActiveTexture/glBindTexture when unchanged)
         for (int i = 0; i < 3; ++i) {
-            glActiveTexture(GL_TEXTURE0 + i);
             GLuint tid = white_tex;
             ComObj* bound_tex_obj = nullptr;
             if (auto* srv = find_obj(cur_ps_srv[i])) {
@@ -658,37 +730,40 @@ struct D3D11State {
                     if (tex->gl_tex) { tid = tex->gl_tex; bound_tex_obj = tex; }
                 }
             }
-            glBindTexture(GL_TEXTURE_2D, tid);
+            bool activated = false;
+            if (gl_bound_tex[i] != tid) {
+                if (gl_active_unit != i) { glActiveTexture(GL_TEXTURE0 + i); gl_active_unit = i; }
+                glBindTexture(GL_TEXTURE_2D, tid);
+                gl_bound_tex[i] = tid;
+                activated = true;
+            }
             if (bound_tex_obj) {
                 if (auto* samp = find_obj(cur_ps_samp[i])) {
                     const GLint flt = (samp->sampler.filter == 0) ? GL_NEAREST : GL_LINEAR;
                     const GLenum ws = d3d_addr_to_gl(samp->sampler.addr_u);
                     const GLenum wt = d3d_addr_to_gl(samp->sampler.addr_v);
-                    if (bound_tex_obj->tex_flt != flt) {
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
-                        bound_tex_obj->tex_flt = flt;
-                    }
-                    if (bound_tex_obj->tex_wrap_s != ws) {
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
-                        bound_tex_obj->tex_wrap_s = ws;
-                    }
-                    if (bound_tex_obj->tex_wrap_t != wt) {
-                        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
-                        bound_tex_obj->tex_wrap_t = wt;
+                    if (bound_tex_obj->tex_flt != flt || bound_tex_obj->tex_wrap_s != ws || bound_tex_obj->tex_wrap_t != wt) {
+                        if (!activated && gl_active_unit != i) { glActiveTexture(GL_TEXTURE0 + i); gl_active_unit = i; }
+                        if (bound_tex_obj->tex_flt != flt) {
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
+                            bound_tex_obj->tex_flt = flt;
+                        }
+                        if (bound_tex_obj->tex_wrap_s != ws) {
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, ws);
+                            bound_tex_obj->tex_wrap_s = ws;
+                        }
+                        if (bound_tex_obj->tex_wrap_t != wt) {
+                            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wt);
+                            bound_tex_obj->tex_wrap_t = wt;
+                        }
                     }
                 }
             }
         }
 
-        // Bind vertex attributes from InputLayout
-        for (int a = 0; a < 4; ++a) glDisableVertexAttribArray(a);
-        // Default values for unbound attributes
-        glVertexAttrib4f(0, 0.f, 0.f, 0.f, 1.f);
-        glVertexAttrib3f(1, 0.f, 0.f, 1.f);
-        glVertexAttrib4f(2, 1.f, 1.f, 1.f, 1.f);
-        glVertexAttrib2f(3, 0.f, 0.f);
-
+        // Bind vertex attributes from InputLayout (only toggle changed attrib array bits)
+        U32 new_attrib_mask = 0;
         if (auto* il = find_obj(cur_il)) {
             GLuint last_vb = 0;
             for (const auto& e : il->input_elems) {
@@ -701,13 +776,20 @@ struct D3D11State {
                     glBindBuffer(GL_ARRAY_BUFFER, vb->gl_buf);
                     last_vb = vb->gl_buf;
                 }
-                glEnableVertexAttribArray(GLuint(e.loc));
+                const U32 bit = 1u << e.loc;
+                new_attrib_mask |= bit;
+                if (!(gl_attrib_mask & bit)) glEnableVertexAttribArray(GLuint(e.loc));
                 GLint sz = e.bgra ? GL_BGRA : e.comps;
                 glVertexAttribPointer(GLuint(e.loc), sz, e.type, e.normalized ? GL_TRUE : GL_FALSE,
                                       GLsizei(cur_vb_stride[e.slot]),
                                       reinterpret_cast<const void*>(std::uintptr_t(cur_vb_offset[e.slot] + e.offset)));
             }
         }
+        const U32 to_disable = gl_attrib_mask & ~new_attrib_mask;
+        for (int a = 0; a < 4; ++a) {
+            if (to_disable & (1u << a)) glDisableVertexAttribArray(GLuint(a));
+        }
+        gl_attrib_mask = new_attrib_mask;
 
         const GLenum mode = d3d_topo_to_gl(cur_topo);
         if (indexed) {
@@ -1409,8 +1491,8 @@ struct D3D11State {
                         sw = int(q.memory.load(box + 12, 32)) - sx;
                         sh = int(q.memory.load(box + 16, 32)) - sy;
                     }
-                    glDisable(GL_SCISSOR_TEST);
-                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    if (!gl_cache_valid || gl_scissor_en) { glDisable(GL_SCISSOR_TEST); gl_scissor_en = false; }
+                    if (!gl_cache_valid || gl_color_mask != 0xFu) { glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); gl_color_mask = 0xFu; }
                     if (!blit_fbo[0]) glGenFramebuffers(2, blit_fbo);
                     glBindFramebuffer(GL_READ_FRAMEBUFFER, blit_fbo[0]);
                     glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, src->gl_tex, 0);
@@ -1431,8 +1513,8 @@ struct D3D11State {
                 auto* dst = find_obj(arg(q, 1));
                 auto* src = find_obj(arg(q, 2));
                 if (gl_ready && dst && src && dst->gl_tex && (src->gl_tex || src->is_backbuffer)) {
-                    glDisable(GL_SCISSOR_TEST);
-                    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                    if (!gl_cache_valid || gl_scissor_en) { glDisable(GL_SCISSOR_TEST); gl_scissor_en = false; }
+                    if (!gl_cache_valid || gl_color_mask != 0xFu) { glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); gl_color_mask = 0xFu; }
                     if (!blit_fbo[0]) glGenFramebuffers(2, blit_fbo);
                     glBindFramebuffer(GL_DRAW_FRAMEBUFFER, blit_fbo[1]);
                     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, dst->gl_tex, 0);
@@ -1510,8 +1592,8 @@ struct D3D11State {
                 cur_rtv = rtv_ptr;
                 bool is_bb = false; int w = 0, h = 0;
                 bind_render_target(is_bb, w, h);
-                glDisable(GL_SCISSOR_TEST);
-                glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+                if (!gl_cache_valid || gl_scissor_en) { glDisable(GL_SCISSOR_TEST); gl_scissor_en = false; }
+                if (!gl_cache_valid || gl_color_mask != 0xFu) { glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); gl_color_mask = 0xFu; }
                 glClearColor(rgba[0], rgba[1], rgba[2], rgba[3]);
                 glClear(GL_COLOR_BUFFER_BIT);
                 cur_rtv = saved_rtv;
@@ -1523,9 +1605,9 @@ struct D3D11State {
                 float d = 1.0f; std::memcpy(&d, &dbits, 4);
                 bool is_bb = false; int w = 0, h = 0;
                 bind_render_target(is_bb, w, h);
-                glDisable(GL_SCISSOR_TEST);
+                if (!gl_cache_valid || gl_scissor_en) { glDisable(GL_SCISSOR_TEST); gl_scissor_en = false; }
                 GLbitfield mask = 0;
-                if (flags & 1) { glDepthMask(GL_TRUE); glClearDepth(d); mask |= GL_DEPTH_BUFFER_BIT; }
+                if (flags & 1) { if (!gl_cache_valid || gl_depth_write != GL_TRUE) { glDepthMask(GL_TRUE); gl_depth_write = GL_TRUE; } glClearDepth(d); mask |= GL_DEPTH_BUFFER_BIT; }
                 if (flags & 2) { glClearStencil(GLint(st & 0xFF)); mask |= GL_STENCIL_BUFFER_BIT; }
                 if (mask) glClear(mask);
                 return 0u;

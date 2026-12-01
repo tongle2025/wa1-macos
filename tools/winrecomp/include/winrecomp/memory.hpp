@@ -50,7 +50,7 @@ private:
         }
     };
     using PageData=std::unique_ptr<std::array<std::uint8_t,PAGE>,PageDelete>;
-    struct Page { PageData data{nullptr,PageDelete{}}; unsigned permissions{}; std::size_t length{PAGE}; const void* static_signature{};bool static_matches{},blocks_linear{};NativePage* native{}; };
+    struct Page { PageData data{nullptr,PageDelete{}}; unsigned permissions{}; std::size_t length{PAGE}; const void* static_signature{};bool static_matches{},blocks_linear{};NativePage* native{}; U32 va_page{0xFFFFFFFFu}; };
     struct Region { U32 base; std::size_t size; std::vector<Page> pages; };
     // Declared before regions so committed page owners die before the arena.
     std::unique_ptr<NativeMemoryArena> linear_arena_;
@@ -63,6 +63,9 @@ private:
     std::array<std::unique_ptr<PageIndex>,1024> page_index_{};
     std::array<std::unique_ptr<NativeIndex>,1024> native_indices_{};
     std::array<NativeIndex*,1024> native_roots_{};
+    // Flat 1-level direct backing pointers for full-length R/W pages (8MB virtual, demand-paged)
+    std::vector<std::uint8_t*> fast_r_{1u << 20, nullptr};
+    std::vector<std::uint8_t*> fast_w_{1u << 20, nullptr};
     mutable std::recursive_mutex mutex_;
     std::uint64_t code_epoch_{};
     const void* native_proof_owner_{};
@@ -73,6 +76,11 @@ private:
     }
     void refresh_native(Page& page){
         if(page.native)*page.native={page.data?page.data->data():nullptr,U32(page.permissions),U32(page.length)};
+        if(page.va_page < (1u << 20)){
+            std::uint8_t* base = (page.data && page.length == PAGE) ? page.data->data() : nullptr;
+            fast_r_[page.va_page] = (base && (page.permissions & Read)) ? base : nullptr;
+            fast_w_[page.va_page] = (base && (page.permissions & Write) && !(page.permissions & Execute)) ? base : nullptr;
+        }
         const bool blocked=linear_arena_ && page.data && (!page.native || page.length!=PAGE ||
             ((page.permissions&Write) && (!(page.permissions&Read) || (page.permissions&Execute))) ||
             ((page.permissions&Execute) && !(page.permissions&Read)));
@@ -151,12 +159,12 @@ private:
         if(r.base%PAGE)return;
         // Allocate leaves before publishing any entries, for atomic failure.
         for(std::size_t i=0;i<r.pages.size();++i){const auto at=r.base+U32(i*PAGE);auto& leaf=page_index_[at>>22];if(!leaf)leaf=std::make_unique<PageIndex>();auto& native=native_indices_[at>>22];if(!native)native=std::make_unique<NativeIndex>();native_roots_[at>>22]=native.get();}
-        for(std::size_t i=0;i<r.pages.size();++i){const auto at=r.base+U32(i*PAGE);auto& page=r.pages[i];page.length=std::min(PAGE,r.size-i*PAGE);(*page_index_[at>>22])[(at>>12)&1023]=&page;page.native=&(*native_indices_[at>>22])[(at>>12)&1023];refresh_native(page);}
+        for(std::size_t i=0;i<r.pages.size();++i){const auto at=r.base+U32(i*PAGE);auto& page=r.pages[i];page.length=std::min(PAGE,r.size-i*PAGE);page.va_page=(at>>12);(*page_index_[at>>22])[(at>>12)&1023]=&page;page.native=&(*native_indices_[at>>22])[(at>>12)&1023];refresh_native(page);}
     }
     void unindex_region(const Region& r) {
         for(const auto& page:r.pages)if(page.blocks_linear)--linear_blockers_;
         if(r.base%PAGE)return;
-        for(std::size_t i=0;i<r.pages.size();++i){const auto at=r.base+U32(i*PAGE);(*page_index_[at>>22])[(at>>12)&1023]=nullptr;*r.pages[i].native={};}
+        for(std::size_t i=0;i<r.pages.size();++i){const auto at=r.base+U32(i*PAGE);(*page_index_[at>>22])[(at>>12)&1023]=nullptr;*r.pages[i].native={};fast_r_[at>>12]=nullptr;fast_w_[at>>12]=nullptr;}
     }
     void discard_pages(Region& r,std::size_t first,std::size_t last) noexcept {
         for(auto i=first;i<=last;){
@@ -344,7 +352,7 @@ public:
         validate(base,bytes.size(),Execute);
         spans(base,bytes.size(),[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){std::copy_n(p.data->data()+off,n,bytes.data()+done);});
     }
-    U32 load(U32 a,unsigned w) {
+    [[gnu::noinline, gnu::cold]] U32 load_slow(U32 a,unsigned w) {
         auto guard=access_lock();width_check(w);
         if(auto* p=indexed_page(a,w/8,Read)){
             const auto* src=p->data->data()+(a&(PAGE-1));
@@ -355,7 +363,7 @@ public:
         validate(a,w/8,Read);
         U32 v=0;spans(a,w/8,[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){for(std::size_t i=0;i<n;++i)v|=U32((*p.data)[off+i])<<unsigned(8*(done+i));});return v;
     }
-    void store(U32 a,U32 v,unsigned w) {
+    [[gnu::noinline, gnu::cold]] void store_slow(U32 a,U32 v,unsigned w) {
         auto guard=access_lock();width_check(w);
         if(auto* p=indexed_page(a,w/8,Write)){
 #ifndef WA1_SKIP_CODE_CHECK
@@ -368,6 +376,30 @@ public:
         }
         validate(a,w/8,Write);
         spans(a,w/8,[&](Page& p,std::size_t off,std::size_t n,std::size_t done,U32){invalidate_code(p);for(std::size_t i=0;i<n;++i)(*p.data)[off+i]=std::uint8_t(v>>unsigned(8*(done+i)));});
+    }
+    [[gnu::always_inline]] U32 load(U32 a,unsigned w) {
+        const U32 off = a & (PAGE - 1);
+        if(__builtin_expect(off <= PAGE - (w >> 3), 1)){
+            if(auto* base = fast_r_[a >> 12]; __builtin_expect(base != nullptr, 1)){
+                const auto* src = base + off;
+                if(w==32){U32 v;std::memcpy(&v,src,4);return v;}
+                if(w==16){std::uint16_t v;std::memcpy(&v,src,2);return v;}
+                return src[0];
+            }
+        }
+        return load_slow(a,w);
+    }
+    [[gnu::always_inline]] void store(U32 a,U32 v,unsigned w) {
+        const U32 off = a & (PAGE - 1);
+        if(__builtin_expect(off <= PAGE - (w >> 3), 1)){
+            if(auto* base = fast_w_[a >> 12]; __builtin_expect(base != nullptr, 1)){
+                auto* dst = base + off;
+                if(w==32){std::memcpy(dst,&v,4);return;}
+                if(w==16){std::uint16_t s=std::uint16_t(v);std::memcpy(dst,&s,2);return;}
+                dst[0]=std::uint8_t(v);return;
+            }
+        }
+        store_slow(a,v,w);
     }
     // The template reference requires an immutable object with static storage;
     // its identity cannot be reused for a different temporary byte sequence.

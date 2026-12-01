@@ -2,6 +2,8 @@
 """Transform generated code_page_*.cpp + dispatch.cpp to add straight-line
 basic-block fallthrough and in-page batching (compiled_block_step)."""
 
+from __future__ import annotations
+
 import glob
 import os
 import re
@@ -17,8 +19,12 @@ NATIVE_HOOKS = {
     0x004ED290, 0x0050A97E, 0x0050DCB0, 0x0050EF30,
 }
 
-CASE_RE = re.compile(r"^case 0x([0-9a-fA-F]+)u: \{")
-SEIP_RET_RE = re.compile(r"^s\.eip=0x([0-9a-fA-F]+)u;\nreturn true; \}$")
+CASE_RE = re.compile(r"^case 0x([0-9a-fA-F]+)u: (?:\w+:\s*)?\{")
+JCC_RE = re.compile(r"^s\.eip=(.+)\?0x([0-9a-fA-F]+)u:0x([0-9a-fA-F]+)u;$")
+JMP_RE = re.compile(r"^\{auto target=0x([0-9a-fA-F]+)u;s\.eip=target;\}$")
+CALL_RE = re.compile(r"^\{auto target=0x([0-9a-fA-F]+)u;wr::push\(s,m,(0x[0-9a-fA-F]+u)\); s\.eip=target;\}$")
+SEIP_CONST_RE = re.compile(r"^s\.eip=0x([0-9a-fA-F]+)u;$")
+FALLTHROUGH_TAIL_RE = re.compile(r"^if \(\+\+n >= limit\) \{ s\.eip=0x([0-9a-fA-F]+)u; return n; \} \}$")
 
 
 def transform_page(path: Path) -> int:
@@ -28,25 +34,35 @@ def transform_page(path: Path) -> int:
         return -1
     page_num = int(m.group(1))
 
-    # Idempotency check
-    if f"unsigned block_page_{page_num}(" in text:
-        return page_num
+    # Support both raw lift_wa1.py output and previously-transformed block_page_N files
+    raw_header = f"bool code_page_{page_num}(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) {{ (void)budget;switch(s.eip) {{"
+    block_header = f"unsigned block_page_{page_num}(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget,unsigned limit) {{"
 
-    header_pat = f"bool code_page_{page_num}(wr::Cpu& s,wr::Memory& m,std::uint64_t& budget) {{ (void)budget;switch(s.eip) {{"
-    idx = text.find(header_pat)
-    if idx < 0:
-        raise RuntimeError(f"Header not found in {path.name}")
-
-    prefix = text[:idx]
-    body = text[idx + len(header_pat):]
-    tail_marker = "\ndefault:return false;\n}}"
-    tidx = body.rfind(tail_marker)
-    if tidx < 0:
-        tail_marker = "\ndefault: return false;\n}}"
+    if block_header in text:
+        idx = text.find(block_header)
+        prefix = text[:idx]
+        sw = text.find("switch(s.eip) {", idx)
+        if sw < 0:
+            raise RuntimeError(f"switch not found in {path.name}")
+        body = text[sw + len("switch(s.eip) {"):]
+        tidx = body.rfind("\n    default: return n;")
+        if tidx < 0:
+            raise RuntimeError(f"block tail not found in {path.name}")
+        cases_text = body[:tidx].lstrip("\n")
+    else:
+        idx = text.find(raw_header)
+        if idx < 0:
+            raise RuntimeError(f"Header not found in {path.name}")
+        prefix = text[:idx]
+        body = text[idx + len(raw_header):]
+        tail_marker = "\ndefault:return false;\n}}"
         tidx = body.rfind(tail_marker)
-    if tidx < 0:
-        raise RuntimeError(f"Tail not found in {path.name}")
-    cases_text = body[:tidx].lstrip("\n")
+        if tidx < 0:
+            tail_marker = "\ndefault: return false;\n}}"
+            tidx = body.rfind(tail_marker)
+        if tidx < 0:
+            raise RuntimeError(f"Tail not found in {path.name}")
+        cases_text = body[:tidx].lstrip("\n")
 
     # Split into individual case blocks
     lines = cases_text.split("\n")
@@ -59,48 +75,85 @@ def transform_page(path: Path) -> int:
             if cur_pc is not None:
                 cases.append((cur_pc, cur_lines))
             cur_pc = int(cm.group(1), 16)
-            cur_lines = [line]
+            # Normalize header line (strip any previously injected goto label)
+            brace_pos = line.find("{")
+            cur_lines = [f"case 0x{cur_pc:x}u: " + line[brace_pos:]]
         else:
             cur_lines.append(line)
     if cur_pc is not None:
         cases.append((cur_pc, cur_lines))
 
-    # Rewrite each case with straight-line fallthrough when next case matches
-    out_cases = []
-    fallthroughs = 0
+    # Build set of valid in-page direct goto targets (not hooked, not GuestFault)
+    valid_targets = set()
+    for pc, clines in cases:
+        if pc in NATIVE_HOOKS:
+            continue
+        if any("GuestFault" in l for l in clines):
+            continue
+        valid_targets.add(pc)
+
+    used_labels = set()
+
+    def jump_stmt(target_pc: int, next_pc: int | None, allow_fallthrough: bool) -> str:
+        if allow_fallthrough and next_pc is not None and target_pc == next_pc and target_pc in valid_targets:
+            return f"if (++n >= limit) {{ s.eip=0x{target_pc:x}u; return n; }}"
+        if target_pc in valid_targets:
+            used_labels.add(target_pc)
+            return f"if (++n >= limit) {{ s.eip=0x{target_pc:x}u; return n; }} goto L_{target_pc:x};"
+        return f"s.eip=0x{target_pc:x}u; return ++n;"
+
+    # Rewrite each case with straight-line fallthrough and direct in-page goto
+    rewritten = []
     for i, (pc, clines) in enumerate(cases):
         next_pc = cases[i + 1][0] if i + 1 < len(cases) else None
-        next_has_fault = (
-            any("GuestFault" in l for l in cases[i + 1][1])
-            if i + 1 < len(cases)
-            else True
-        )
-        # Check if last 2 lines are "s.eip=0xNEXTu;" and "return true; }"
-        if (
-            len(clines) >= 3
-            and clines[-1] == "return true; }"
-            and clines[-2].startswith("s.eip=0x")
-            and clines[-2].endswith("u;")
-        ):
-            target_hex = clines[-2][8:-2]
-            target_pc = int(target_hex, 16)
-            if (
-                next_pc is not None
-                and target_pc == next_pc
-                and next_pc not in NATIVE_HOOKS
-                and not next_has_fault
-            ):
-                clines = clines[:-2] + [
-                    f"if (++n >= limit) {{ s.eip=0x{target_hex}u; return n; }} }}"
-                ]
-                fallthroughs += 1
+
+        # Normalize previously-transformed fallthrough tail back to logical form
+        if len(clines) >= 2 and FALLTHROUGH_TAIL_RE.match(clines[-1]):
+            tm = FALLTHROUGH_TAIL_RE.match(clines[-1])
+            target_pc = int(tm.group(1), 16)
+            stmt = jump_stmt(target_pc, next_pc, allow_fallthrough=True)
+            clines = clines[:-1] + [stmt + " }"]
+            rewritten.append((pc, clines))
+            continue
+
+        # Normalize raw "return true; }" or previous "++n; break; }"
+        if len(clines) >= 2 and clines[-1] in ("return true; }", "++n; break; }"):
+            ctrl = clines[-2]
+            m_jcc = JCC_RE.match(ctrl)
+            m_jmp = JMP_RE.match(ctrl)
+            m_call = CALL_RE.match(ctrl)
+            m_seip = SEIP_CONST_RE.match(ctrl)
+            if m_jcc:
+                cond = m_jcc.group(1)
+                t1 = int(m_jcc.group(2), 16)
+                t2 = int(m_jcc.group(3), 16)
+                s1 = jump_stmt(t1, next_pc, allow_fallthrough=False)
+                s2 = jump_stmt(t2, next_pc, allow_fallthrough=True)
+                clines = clines[:-2] + [f"if ({cond}) {{ {s1} }} {s2} }}"]
+            elif m_jmp:
+                t = int(m_jmp.group(1), 16)
+                s1 = jump_stmt(t, next_pc, allow_fallthrough=True)
+                clines = clines[:-2] + [f"{s1} }}"]
+            elif m_call:
+                t = int(m_call.group(1), 16)
+                ret_u = m_call.group(2)
+                s1 = jump_stmt(t, next_pc, allow_fallthrough=True)
+                clines = clines[:-2] + [f"wr::push(s,m,{ret_u}); {s1} }}"]
+            elif m_seip:
+                t = int(m_seip.group(1), 16)
+                s1 = jump_stmt(t, next_pc, allow_fallthrough=True)
+                clines = clines[:-2] + [f"{s1} }}"]
             else:
+                # Indirect jump / ret / etc.: keep break to re-check page & dispatch
                 clines = clines[:-1] + ["++n; break; }"]
-        elif clines[-1] == "return true; }":
-            clines = clines[:-1] + ["++n; break; }"]
-        else:
-            # e.g., GuestFault throws directly
-            pass
+        rewritten.append((pc, clines))
+
+    out_cases = []
+    for pc, clines in rewritten:
+        if pc in used_labels:
+            head = clines[0]
+            prefix_case = f"case 0x{pc:x}u: "
+            clines[0] = f"case 0x{pc:x}u: L_{pc:x}: " + head[len(prefix_case):]
         out_cases.append("\n".join(clines))
 
     hook_guard = ""

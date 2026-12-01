@@ -34,7 +34,7 @@ target_include_directories(wr_runtime PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/third_party/x87_math
 )
 target_link_libraries(wr_runtime PUBLIC wa2_x87_transcend)
-target_compile_options(wr_runtime PRIVATE -O2)
+target_compile_options(wr_runtime PRIVATE -O3 -mcpu=native -flto=thin)
 
 # Lifted WA1 code pages (275 generated C++20 files)
 file(GLOB WA1_CODE_PAGES CONFIGURE_DEPENDS "${GEN_ROOT}/code_page_*.cpp")
@@ -47,8 +47,8 @@ target_include_directories(wa1_lifted PRIVATE
     ${WR_ROOT}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
 )
-# Use -O2 + skip static .text SMC check for locked 60 FPS native ARM64 execution
-target_compile_options(wa1_lifted PRIVATE -O2 -DWA1_SKIP_CODE_CHECK -Wno-unused-variable -Wno-unused-parameter)
+# Use -O3 + native ARM64 + ThinLTO + skip static .text SMC check for locked 60 FPS execution
+target_compile_options(wa1_lifted PRIVATE -O3 -mcpu=native -flto=thin -DWA1_SKIP_CODE_CHECK -Wno-unused-variable -Wno-unused-parameter)
 
 # Native ARM64 WA1 host executable
 add_executable(wa1_macos
@@ -63,7 +63,8 @@ add_executable(wa1_macos
     src/wa1_ffmpeg.cpp
 )
 set_source_files_properties(src/wa1_macos_window.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
-target_compile_options(wa1_macos PRIVATE -O2 -DWA1_SKIP_CODE_CHECK)
+target_compile_options(wa1_macos PRIVATE -O3 -mcpu=native -flto=thin -DWA1_SKIP_CODE_CHECK)
+target_link_options(wa1_macos PRIVATE -flto=thin)
 target_include_directories(wa1_macos PRIVATE ${SDL2_INCLUDE_DIRS} ${FFMPEG_INCLUDE_DIRS} ${OPUS_INCLUDE_DIRS})
 target_link_directories(wa1_macos PRIVATE ${SDL2_LIBRARY_DIRS} ${FFMPEG_LIBRARY_DIRS} ${OPUS_LIBRARY_DIRS})
 target_link_libraries(wa1_macos PRIVATE

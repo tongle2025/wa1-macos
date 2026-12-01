@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace wa1 {
@@ -81,6 +82,7 @@ struct FsState {
     fs::path save_dir;
     U32 next_file_handle{0x80001000u};
     std::map<U32, std::shared_ptr<OpenFile>> files;
+    mutable std::unordered_map<std::string, fs::path> game_path_cache;
 
     fs::path map_path(const std::string& raw) const {
         std::string s = raw;
@@ -106,7 +108,13 @@ struct FsState {
             std::string fname = (pos == std::string::npos) ? s : s.substr(pos + 1);
             return save_dir / fname;
         }
-        return resolve_case_insensitive(game_root, s);
+        std::string key = to_lower(s);
+        if (auto it = game_path_cache.find(key); it != game_path_cache.end()) {
+            return it->second;
+        }
+        fs::path resolved = resolve_case_insensitive(game_root, s);
+        game_path_cache.emplace(std::move(key), resolved);
+        return resolved;
     }
 
     U32 open_file(wr::Process& q, const std::string& raw_path, U32 access, U32 creation) {
