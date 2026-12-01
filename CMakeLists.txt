@@ -64,7 +64,7 @@ add_executable(wa1_macos
 )
 set_source_files_properties(src/wa1_macos_window.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 target_compile_options(wa1_macos PRIVATE -O3 -mcpu=native -flto=thin -DWA1_SKIP_CODE_CHECK)
-target_link_options(wa1_macos PRIVATE -flto=thin)
+target_link_options(wa1_macos PRIVATE -flto=thin "-Wl,-cache_path_lto,${CMAKE_BINARY_DIR}/lto_cache")
 target_include_directories(wa1_macos PRIVATE ${SDL2_INCLUDE_DIRS} ${FFMPEG_INCLUDE_DIRS} ${OPUS_INCLUDE_DIRS})
 target_link_directories(wa1_macos PRIVATE ${SDL2_LIBRARY_DIRS} ${FFMPEG_LIBRARY_DIRS} ${OPUS_LIBRARY_DIRS})
 target_link_libraries(wa1_macos PRIVATE

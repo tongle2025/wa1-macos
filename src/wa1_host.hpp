@@ -60,5 +60,6 @@ struct HostState {
 HostState& host();
 void host_update_viewport();
 void host_poll_sdl_events();
+void host_shutdown();
 
 } // namespace wa1

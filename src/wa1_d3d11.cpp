@@ -1122,7 +1122,7 @@ struct D3D11State {
                 static Uint64 last_fps_ticks = SDL_GetPerformanceCounter();
                 static std::uint64_t last_insts = 0;
                 static std::uint64_t last_apis = 0;
-                if (present_count % 60 == 0) {
+                if (present_count % 30 == 0) {
                     const Uint64 now_t = SDL_GetPerformanceCounter();
                     const double freq = double(SDL_GetPerformanceFrequency());
                     const double total_ms = double(now_t - last_fps_ticks) * 1000.0 / freq;
@@ -1131,16 +1131,32 @@ struct D3D11State {
                     const double swap_ms = double(perf_swap_ticks) * 1000.0 / freq;
                     const double sleep_ms = double(scheduler_take_sleep_ns()) / 1e6;
                     const double cpu_ms = std::max(0.0, total_ms - draw_ms - map_ms - swap_ms - sleep_ms);
-                    const double kinst_f = double(q.executed_instructions - last_insts) / (60.0 * 1000.0);
-                    const double api_f = double(q.api_calls - last_apis) / 60.0;
+                    const double kinst_f = double(q.executed_instructions - last_insts) / (30.0 * 1000.0);
+                    const double api_f = double(q.api_calls - last_apis) / 30.0;
                     last_insts = q.executed_instructions;
                     last_apis = q.api_calls;
                     last_fps_ticks = now_t;
-                    std::fprintf(stderr,
-                        "[WA1-FPS] frame=%u fps=%.1f (%.2f ms/f: cpu=%.2f sleep=%.2f draw=%.2f map=%.2f swap=%.2f | draws/f=%.1f kInst/f=%.0f api/f=%.0f)\n",
-                        present_count, total_ms > 0 ? 60000.0 / total_ms : 0.0,
-                        total_ms / 60.0, cpu_ms / 60.0, sleep_ms / 60.0, draw_ms / 60.0, map_ms / 60.0, swap_ms / 60.0,
-                        double(perf_draws_60) / 60.0, kinst_f, api_f);
+                    const double fps = total_ms > 0 ? 30000.0 / total_ms : 0.0;
+                    if (!hs.headless && hs.window && macos_hud_is_visible()) {
+                        HudMetrics hm;
+                        hm.fps = fps;
+                        hm.frame_ms = total_ms / 30.0;
+                        hm.cpu_ms = cpu_ms / 30.0;
+                        hm.draw_ms = draw_ms / 30.0;
+                        hm.map_ms = map_ms / 30.0;
+                        hm.swap_ms = swap_ms / 30.0;
+                        hm.sleep_ms = sleep_ms / 30.0;
+                        hm.draws_per_frame = double(perf_draws_60) / 30.0;
+                        hm.kinst_per_frame = kinst_f;
+                        macos_hud_update(hs.window, hm);
+                    }
+                    if (present_count % 60 == 0) {
+                        std::fprintf(stderr,
+                            "[WA1-FPS] frame=%u fps=%.1f (%.2f ms/f: cpu=%.2f sleep=%.2f draw=%.2f map=%.2f swap=%.2f | draws/f=%.1f kInst/f=%.0f api/f=%.0f)\n",
+                            present_count, fps,
+                            total_ms / 30.0, cpu_ms / 30.0, sleep_ms / 30.0, draw_ms / 30.0, map_ms / 30.0, swap_ms / 30.0,
+                            double(perf_draws_60) / 30.0, kinst_f, api_f);
+                    }
                     perf_draw_ticks = perf_map_ticks = perf_swap_ticks = 0;
                     perf_draws_60 = perf_maps_60 = 0;
                     perf_tex_bytes_60 = perf_buf_bytes_60 = 0;
@@ -1210,9 +1226,19 @@ struct D3D11State {
                 if (out) q.memory.store(out, backbuffer_ptr, 32);
                 return 0u;
             }}},
-            {10, {3, [](wr::Process&) { return 0u; }}}, // SetFullscreenState
-            {11, {3, [](wr::Process& q) {
-                if (arg(q, 1)) q.memory.store(arg(q, 1), 0u, 32);
+            {10, {3, [](wr::Process& q) { // SetFullscreenState(Fullscreen, pTarget)
+                const bool want = (arg(q, 1) != 0);
+                std::fprintf(stderr, "[WA1-GL] IDXGISwapChain::SetFullscreenState(%d)\n", want ? 1 : 0);
+                auto& hs = host();
+                if (!hs.headless && hs.window) {
+                    macos_set_fullscreen(hs.window, want);
+                    host_update_viewport();
+                }
+                return 0u;
+            }}},
+            {11, {3, [](wr::Process& q) { // GetFullscreenState(pFullscreen, ppTarget)
+                const U32 is_fs = (!host().headless && host().window && macos_is_fullscreen(host().window)) ? 1u : 0u;
+                if (arg(q, 1)) q.memory.store(arg(q, 1), is_fs, 32);
                 if (arg(q, 2)) q.memory.store(arg(q, 2), 0u, 32);
                 return 0u;
             }}},
@@ -1229,14 +1255,35 @@ struct D3D11State {
             {13, {6, [this](wr::Process& q) { // ResizeBuffers(cnt, w, h, fmt, flags)
                 U32 w = arg(q, 2), h = arg(q, 3);
                 if (w > 0 && h > 0) {
-                    host().logical_w = int(w);
-                    host().logical_h = int(h);
+                    auto& hs = host();
+                    hs.logical_w = int(w);
+                    hs.logical_h = int(h);
                     if (auto bb = find_obj(backbuffer_ptr)) { bb->width = w; bb->height = h; }
+                    if (!hs.headless && hs.window) {
+                        macos_resize_window(hs.window, int(w), int(h));
+                    }
                     host_update_viewport();
                 }
                 return 0u;
             }}},
-            {14, {2, [](wr::Process&) { return 0u; }}}, // ResizeTarget
+            {14, {2, [](wr::Process& q) { // ResizeTarget(pNewTargetParameters)
+                U32 desc = arg(q, 1);
+                if (desc) {
+                    U32 w = q.memory.load(desc + 0, 32);
+                    U32 h = q.memory.load(desc + 4, 32);
+                    std::fprintf(stderr, "[WA1-GL] IDXGISwapChain::ResizeTarget(%ux%u)\n", w, h);
+                    if (w > 0 && h > 0) {
+                        auto& hs = host();
+                        hs.logical_w = int(w);
+                        hs.logical_h = int(h);
+                        if (!hs.headless && hs.window) {
+                            macos_resize_window(hs.window, int(w), int(h));
+                        }
+                        host_update_viewport();
+                    }
+                }
+                return 0u;
+            }}},
             {15, {2, [this](wr::Process& q) {
                 auto obj = make_object(q, "IDXGIOutput", ensure_output_vtbl(q));
                 if (arg(q, 1)) q.memory.store(arg(q, 1), obj->guest_ptr, 32);

@@ -139,6 +139,12 @@ void host_poll_sdl_events() {
                 h.msg_queue.push_back({0x0012u, 0, 0});
                 break;
             }
+            // F3 or Cmd+I -> toggle built-in performance HUD overlay
+            if (ev.key.keysym.scancode == SDL_SCANCODE_F3 ||
+                (ev.key.keysym.scancode == SDL_SCANCODE_I && (mods & KMOD_GUI))) {
+                macos_hud_toggle(h.window);
+                break;
+            }
             // Cmd+D -> dump next frame's D3D11 draw calls + textures
             if (ev.key.keysym.scancode == SDL_SCANCODE_D && (mods & KMOD_GUI)) {
                 h.trace_next_frame = true;
@@ -212,6 +218,19 @@ void host_poll_sdl_events() {
             break;
         }
     }
+}
+
+void host_shutdown() {
+    auto& h = host();
+    if (h.gl_context) {
+        SDL_GL_DeleteContext(h.gl_context);
+        h.gl_context = nullptr;
+    }
+    if (h.window) {
+        SDL_DestroyWindow(h.window);
+        h.window = nullptr;
+    }
+    SDL_Quit();
 }
 
 } // namespace wa1

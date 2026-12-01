@@ -1,5 +1,6 @@
 #include "wa1_shims.hpp"
 #include "wa1_host.hpp"
+#include "wa1_macos_window.hpp"
 #include "wa1_scheduler.hpp"
 #include <winrecomp/win32_state.hpp>
 #include <chrono>
@@ -423,7 +424,8 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
         U32 rc = arg(q, 1);
         if (rc) {
             q.memory.store(rc + 0, 0, 32); q.memory.store(rc + 4, 0, 32);
-            q.memory.store(rc + 8, 1280, 32); q.memory.store(rc + 12, 720, 32);
+            q.memory.store(rc + 8, static_cast<U32>(host().logical_w), 32);
+            q.memory.store(rc + 12, static_cast<U32>(host().logical_h), 32);
         }
         return 1u;
     });
@@ -431,7 +433,8 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
         U32 rc = arg(q, 1);
         if (rc) {
             q.memory.store(rc + 0, 0, 32); q.memory.store(rc + 4, 0, 32);
-            q.memory.store(rc + 8, 1280, 32); q.memory.store(rc + 12, 720, 32);
+            q.memory.store(rc + 8, static_cast<U32>(host().logical_w), 32);
+            q.memory.store(rc + 12, static_cast<U32>(host().logical_h), 32);
         }
         return 1u;
     });
@@ -445,10 +448,46 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
     });
     u32("GetWindowLongA", 2, [](auto&) { return 0x10CF0000u; });
     u32("SetWindowLongA", 3, [](auto&) { return 0x10CF0000u; });
-    u32("SetWindowPos", 7, [](auto&) { return 1u; });
+    u32("SetWindowPos", 7, [](auto& q) {
+        const U32 cx = arg(q, 4), cy = arg(q, 5), flags = arg(q, 6);
+        if (!(flags & 0x0001u /*SWP_NOSIZE*/) && cx >= 320 && cy >= 200 && cx <= 7680 && cy <= 4320) {
+            auto& hs = host();
+            std::fprintf(stderr, "[WA1] SetWindowPos(%ux%u flags=0x%x)\n", cx, cy, flags);
+            hs.logical_w = int(cx);
+            hs.logical_h = int(cy);
+            if (!hs.headless && hs.window) {
+                macos_resize_window(hs.window, int(cx), int(cy));
+                host_update_viewport();
+            }
+        }
+        return 1u;
+    });
     u32("ShowCursor", 1, [](auto&) { return 1u; });
     u32("SetCursor", 1, [](auto& q) { return arg(q, 0); });
-    u32("DefWindowProcA", 4, [](auto&) { return 0u; });
+    auto destroy_main_window = [st](wr::Process& q, U32 hwnd) {
+        std::fprintf(stderr, "[WA1] DestroyWindow(0x%08x)\n", hwnd);
+        if (st->wnd_proc) {
+            std::array<U32, 4> a_destroy{hwnd, 0x0002u /*WM_DESTROY*/, 0u, 0u};
+            q.callback(st->wnd_proc, a_destroy, true);
+            std::array<U32, 4> a_ncdestroy{hwnd, 0x0082u /*WM_NCDESTROY*/, 0u, 0u};
+            q.callback(st->wnd_proc, a_ncdestroy, true);
+        }
+        if (!host().quit_requested) {
+            host().quit_requested = true;
+            host().msg_queue.push_back({0x0012u /*WM_QUIT*/, 0, 0});
+        }
+    };
+    u32("DestroyWindow", 1, [destroy_main_window](auto& q) {
+        destroy_main_window(q, arg(q, 0));
+        return 1u;
+    });
+    u32("DefWindowProcA", 4, [destroy_main_window](auto& q) {
+        const U32 hwnd = arg(q, 0), msg = arg(q, 1);
+        if (msg == 0x0010u /*WM_CLOSE*/) {
+            destroy_main_window(q, hwnd);
+        }
+        return 0u;
+    });
     u32("GetCursorPos", 1, [](auto& q) {
         U32 pt = arg(q, 0);
         if (pt) {
@@ -470,6 +509,11 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
             if (!hs.msg_queue.empty()) {
                 auto m = hs.msg_queue.front();
                 hs.msg_queue.pop_front();
+                // Pump cooperative worker threads on WM_CLOSE/WM_USER so self-reposting
+                // shutdown polls (PostMessageA(WM_USER)) never starve worker thread teardown.
+                if (m.msg == 0x0010u || m.msg >= 0x0400u) {
+                    scheduler_pump(q, 4);
+                }
                 if (lpMsg) {
                     q.memory.store(lpMsg + 0, st->main_hwnd, 32);
                     q.memory.store(lpMsg + 4, m.msg, 32);
@@ -502,12 +546,30 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
         return 0u;
     });
     u32("PostMessageA", 4, [](auto& q) {
-        host().msg_queue.push_back({arg(q, 1), arg(q, 2), arg(q, 3)});
+        const U32 msg = arg(q, 1);
+        if (msg == 0x0012u /*WM_QUIT*/) host().quit_requested = true;
+        host().msg_queue.push_back({msg, arg(q, 2), arg(q, 3)});
         return 1u;
     });
     u32("SendMessageA", 4, [st](auto& q) {
+        const U32 msg = arg(q, 1);
+        if (msg == 0x0012u /*WM_QUIT*/) {
+            host().quit_requested = true;
+            host().msg_queue.push_back({0x0012u, arg(q, 2), arg(q, 3)});
+            return 0u;
+        }
+        // On Windows, SendMessage from a worker thread marshals to the window's owner thread (tid=1).
+        // Running WndProc(WM_USER) directly on tid=4 deadlocks when shutdown stops/waits on tid=4.
+        if (q.state().current_thread_id != 1u) {
+            host().msg_queue.push_back({msg, arg(q, 2), arg(q, 3)});
+            if (msg == 0x0400u /*WM_USER shutdown*/) {
+                host().msg_queue.push_back({0x0010u /*WM_CLOSE*/, 0u, 0u});
+            }
+            q.state().yield_requested = true;
+            return 0u;
+        }
         if (st->wnd_proc) {
-            std::array<U32, 4> a{arg(q, 0), arg(q, 1), arg(q, 2), arg(q, 3)};
+            std::array<U32, 4> a{arg(q, 0), msg, arg(q, 2), arg(q, 3)};
             return q.callback(st->wnd_proc, a, true);
         }
         return 0u;
@@ -543,6 +605,9 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
         std::string txt = arg(q, 1) ? q.read_string(arg(q, 1), 512) : "";
         std::string cap = arg(q, 2) ? q.read_string(arg(q, 2), 256) : "";
         std::fprintf(stderr, "[WA1] MessageBoxA(caption=\"%s\", text=\"%s\")\n", cap.c_str(), txt.c_str());
+        return 1u; // IDOK
+    });
+    u32("DialogBoxParamA", 5, [](auto&) {
         return 1u; // IDOK
     });
     stub_log("USER32.dll", "ClipCursor", 1, 1);

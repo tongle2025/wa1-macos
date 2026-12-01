@@ -832,6 +832,7 @@ int main(int argc, char** argv) {
                          rc,
                          static_cast<unsigned long long>(process.executed_instructions),
                          static_cast<unsigned long long>(process.api_calls));
+            wa1::host_shutdown();
             return static_cast<int>(rc);
         } catch (const wr::GuestFault& f) {
             std::fprintf(stderr, "[WA1] GuestFault at 0x%08x (EIP=0x%08x ESP=0x%08x): %s\n",
