@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export DYLD_FALLBACK_LIBRARY_PATH="/opt/homebrew/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
-
 DIR="$(cd "$(dirname "$0")" && pwd)"
 RES="$DIR/../Resources"
 BIN="$DIR/wa1_macos"
+
+export DYLD_FALLBACK_LIBRARY_PATH="$DIR/../Frameworks:/opt/homebrew/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}"
 
 DEFAULT_GAME_ROOT="$HOME/Library/Application Support/wa1-macos/game_data"
 GAME_ROOT="${WA1_GAME_ROOT:-}"
