@@ -1,0 +1,38 @@
+# Build outputs and generated recompilation artifacts (copyright-derived)
+build/
+generated/
+logs/
+save/
+third_party/zydis/
+input/
+
+# Copyrighted game assets & saves (NEVER commit)
+*.exe
+*.dll
+*.pck
+*.tex
+*.fnt
+*.sdat
+*.movie
+*.bin
+*.sav
+*.dat
+Data/
+hd/
+
+# Debug dumps, secrets, macOS & IDE
+*.ppm
+*.jpg
+*.png
+*.pcm
+*.csv
+*.log
+.env
+.DS_Store
+*.app/
+*.dmg
+*.zip
+__pycache__/
+*.pyc
+.vscode/
+.idea/

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+RES="$DIR/../Resources"
+BIN="$DIR/wa1_macos"
+
+DEFAULT_GAME_ROOT="$HOME/Library/Application Support/wa1-macos/game_data"
+GAME_ROOT="${WA1_GAME_ROOT:-}"
+if [[ -z "$GAME_ROOT" ]]; then
+    if [[ -d "$RES/game_data/Data" ]]; then
+        GAME_ROOT="$RES/game_data"
+    elif [[ -d "$DEFAULT_GAME_ROOT/Data" ]]; then
+        GAME_ROOT="$DEFAULT_GAME_ROOT"
+    else
+        osascript -e 'display dialog "未找到 WHITE ALBUM 游戏数据目录。请设置环境变量 WA1_GAME_ROOT 或将 Data 目录放入应用 Resources/game_data。" buttons {"好"} default button 1 with icon caution'
+        exit 1
+    fi
+fi
+
+EXE_PATH="$GAME_ROOT/WHITE ALBUM Memories like Falling Snow.exe"
+SAVE_DIR="${WA1_SAVE_DIR:-$HOME/Library/Application Support/wa1-macos/save}"
+mkdir -p "$SAVE_DIR"
+
+exec "$BIN" --exe "$EXE_PATH" --game-root "$GAME_ROOT" --save-dir "$SAVE_DIR" "$@"
