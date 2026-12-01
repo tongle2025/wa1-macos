@@ -39,8 +39,15 @@ open "build/WHITE ALBUM.app"
 Environment overrides supported by the launcher:
 - `WA1_GAME_ROOT`: Path to the game installation directory containing `Data/` and `WHITE ALBUM Memories like Falling Snow.exe`.
 - `WA1_SAVE_DIR`: Custom save directory (defaults to `~/Library/Application Support/wa1-macos/save`).
+- `WA1_HUD=1`: Show the built-in Retina performance HUD (FPS, CPU%, Power W, frame breakdown, memory, wakeups/s) on startup.
+- `MTL_HUD_ENABLED=1`: Enable Apple's native Metal Performance HUD alongside the game.
 - `WA1_MUTE=1`: Mute audio output.
 
 ### Shortcuts
-- `Cmd+F` or `Alt+Enter`: Toggle native macOS fullscreen
+- `Cmd+F` or `Alt+Enter`: Toggle native macOS Spaces fullscreen (synced with the green traffic light and in-game Options)
+- `F3` or `Cmd+I`: Toggle built-in Retina performance HUD
 - `Cmd+Q`: Quit cleanly
+
+### Documentation
+- [AGENTS.md](AGENTS.md): Engineering standards, asset separation rules, and non-negotiable red lines.
+- [docs/TECHNICAL_OVERVIEW.md](docs/TECHNICAL_OVERVIEW.md): Detailed architecture, 37 native ARM64 hooks, root-cause archive, and headless debugging workflow.

@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <sys/stat.h>
 #include <unordered_map>
 #include <vector>
 
@@ -298,6 +299,36 @@ void install_filesystem(wr::Process& process, const fs::path& game_root, const f
     k32("GetFileType", 1, [st](wr::Process& q) {
         if (st->files.contains(arg(q, 0))) return 1u; // FILE_TYPE_DISK
         return 2u; // FILE_TYPE_CHAR
+    });
+    k32("GetFileInformationByHandle", 2, [st](wr::Process& q) {
+        auto it = st->files.find(arg(q, 0));
+        U32 out = arg(q, 1);
+        if (it == st->files.end() || !out) { q.set_error(6); return 0u; }
+        struct stat sb{};
+        if (::fstat(::fileno(it->second->fp), &sb) != 0) { q.set_error(6); return 0u; }
+        auto to_ft = [](const struct timespec& ts) -> std::uint64_t {
+            return (static_cast<std::uint64_t>(ts.tv_sec) + 11644473600ull) * 10000000ull +
+                   static_cast<std::uint64_t>(ts.tv_nsec / 100);
+        };
+        const std::uint64_t cft = to_ft(sb.st_birthtimespec);
+        const std::uint64_t aft = to_ft(sb.st_atimespec);
+        const std::uint64_t mft = to_ft(sb.st_mtimespec);
+        const std::uint64_t fsz = static_cast<std::uint64_t>(sb.st_size);
+        // BY_HANDLE_FILE_INFORMATION (52 bytes)
+        q.memory.store(out + 0,  0x80u /*FILE_ATTRIBUTE_NORMAL*/, 32);
+        q.memory.store(out + 4,  U32(cft & 0xffffffffu), 32);
+        q.memory.store(out + 8,  U32(cft >> 32), 32);
+        q.memory.store(out + 12, U32(aft & 0xffffffffu), 32);
+        q.memory.store(out + 16, U32(aft >> 32), 32);
+        q.memory.store(out + 20, U32(mft & 0xffffffffu), 32);
+        q.memory.store(out + 24, U32(mft >> 32), 32);
+        q.memory.store(out + 28, 1u /*dwVolumeSerialNumber*/, 32);
+        q.memory.store(out + 32, U32(fsz >> 32), 32);
+        q.memory.store(out + 36, U32(fsz & 0xffffffffu), 32);
+        q.memory.store(out + 40, 1u /*nNumberOfLinks*/, 32);
+        q.memory.store(out + 44, U32(sb.st_ino >> 32), 32);
+        q.memory.store(out + 48, U32(sb.st_ino & 0xffffffffu), 32);
+        return 1u;
     });
     k32("CloseHandle", 1, [st](wr::Process& q) {
         st->files.erase(arg(q, 0));

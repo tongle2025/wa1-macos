@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <map>
@@ -237,6 +238,81 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
         }
         return 0u;
     });
+    k32("GetLocalTime", 1, [](auto& q) {
+        U32 ptr = arg(q, 0);
+        if (ptr) {
+            const auto now = std::chrono::system_clock::now();
+            const std::time_t t = std::chrono::system_clock::to_time_t(now);
+            std::tm tm{};
+            localtime_r(&t, &tm);
+            const auto ms = static_cast<unsigned>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+            const std::array<unsigned, 8> fields{
+                unsigned(tm.tm_year + 1900), unsigned(tm.tm_mon + 1), unsigned(tm.tm_wday),
+                unsigned(tm.tm_mday), unsigned(tm.tm_hour), unsigned(tm.tm_min), unsigned(tm.tm_sec), ms
+            };
+            for (unsigned i = 0; i < 8; ++i) q.memory.store(ptr + i * 2, fields[i], 16);
+        }
+        return 0u;
+    });
+    k32("GetTimeZoneInformation", 1, [](auto& q) {
+        U32 out = arg(q, 0);
+        if (out) {
+            for (U32 i = 0; i < 172; i += 4) q.memory.store(out + i, 0u, 32);
+            const std::time_t t = std::time(nullptr);
+            std::tm tm{};
+            localtime_r(&t, &tm);
+            // Win32 Bias is in minutes: UTC = local + Bias => Bias = -tm_gmtoff / 60
+            const std::int32_t bias = static_cast<std::int32_t>(-tm.tm_gmtoff / 60);
+            q.memory.store(out + 0, static_cast<U32>(bias), 32);
+            const char* tz = tm.tm_zone ? tm.tm_zone : "LOC";
+            for (unsigned i = 0; tz[i] && i < 31; ++i) {
+                q.memory.store(out + 4 + i * 2, static_cast<U32>(static_cast<unsigned char>(tz[i])), 16);
+                q.memory.store(out + 88 + i * 2, static_cast<U32>(static_cast<unsigned char>(tz[i])), 16);
+            }
+        }
+        return 1u; // TIME_ZONE_ID_STANDARD
+    });
+    k32("FileTimeToLocalFileTime", 2, [](auto& q) {
+        U32 in_ptr = arg(q, 0), out_ptr = arg(q, 1);
+        if (!in_ptr || !out_ptr) return 0u;
+        const std::uint64_t ticks = (std::uint64_t(q.memory.load(in_ptr + 4, 32)) << 32) | q.memory.load(in_ptr, 32);
+        const std::time_t now_t = std::time(nullptr);
+        std::tm tm{};
+        localtime_r(&now_t, &tm);
+        const std::int64_t offset_ticks = static_cast<std::int64_t>(tm.tm_gmtoff) * 10000000ll;
+        const std::uint64_t local_ticks = static_cast<std::uint64_t>(static_cast<std::int64_t>(ticks) + offset_ticks);
+        q.memory.store(out_ptr + 0, U32(local_ticks & 0xffffffffu), 32);
+        q.memory.store(out_ptr + 4, U32(local_ticks >> 32), 32);
+        return 1u;
+    });
+    k32("SystemTimeToTzSpecificLocalTime", 3, [](auto& q) {
+        U32 tz_ptr = arg(q, 0), utc_ptr = arg(q, 1), loc_ptr = arg(q, 2);
+        if (!utc_ptr || !loc_ptr) return 0u;
+        std::tm utc_tm{};
+        utc_tm.tm_year = int(q.memory.load(utc_ptr + 0, 16)) - 1900;
+        utc_tm.tm_mon  = int(q.memory.load(utc_ptr + 2, 16)) - 1;
+        utc_tm.tm_mday = int(q.memory.load(utc_ptr + 6, 16));
+        utc_tm.tm_hour = int(q.memory.load(utc_ptr + 8, 16));
+        utc_tm.tm_min  = int(q.memory.load(utc_ptr + 10, 16));
+        utc_tm.tm_sec  = int(q.memory.load(utc_ptr + 12, 16));
+        const unsigned ms = q.memory.load(utc_ptr + 14, 16);
+        std::time_t t = timegm(&utc_tm);
+        std::tm loc_tm{};
+        if (tz_ptr) {
+            const std::int32_t bias_min = static_cast<std::int32_t>(q.memory.load(tz_ptr + 0, 32));
+            t -= static_cast<std::time_t>(bias_min) * 60;
+            gmtime_r(&t, &loc_tm);
+        } else {
+            localtime_r(&t, &loc_tm);
+        }
+        const std::array<unsigned, 8> fields{
+            unsigned(loc_tm.tm_year + 1900), unsigned(loc_tm.tm_mon + 1), unsigned(loc_tm.tm_wday),
+            unsigned(loc_tm.tm_mday), unsigned(loc_tm.tm_hour), unsigned(loc_tm.tm_min), unsigned(loc_tm.tm_sec), ms
+        };
+        for (unsigned i = 0; i < 8; ++i) q.memory.store(loc_ptr + i * 2, fields[i], 16);
+        return 1u;
+    });
     k32("GetSystemTimeAsFileTime", 1, [](auto& q) {
         U32 ptr = arg(q, 0);
         if (ptr) {
@@ -389,7 +465,6 @@ void install_wa1_shims(wr::Process& process, const HostConfig& config) {
     });
     stub_log("KERNEL32.dll", "FindFirstFileExW", 6, 0xffffffffu);
     stub_log("KERNEL32.dll", "FindNextFileW", 2, 0);
-    stub_log("KERNEL32.dll", "SystemTimeToTzSpecificLocalTime", 3, 1);
     stub_log("KERNEL32.dll", "RtlUnwind", 4, 0);
 
     // --- USER32.dll ---

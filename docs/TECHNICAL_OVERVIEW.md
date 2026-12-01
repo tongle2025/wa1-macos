@@ -56,8 +56,9 @@ input/WA1.exe (32-bit PE32, gitignored)
 ```
 
 关键编译选项（见 `CMakeLists.txt`）：
-- `-O2`：对 `wr_runtime`、`wa1_lifted` 与 `wa1_macos` 统一开启。
+- `-O3 -mcpu=native -flto=thin`：对 `wr_runtime`、`wa1_lifted` 与 `wa1_macos` 统一开启 Apple Silicon 原生指令调度与 ThinLTO 跨目标内联，并通过 `-Wl,-cache_path_lto` 缓存增量链接结果（单文件改动链接 ~8–12 秒）。
 - `-DWA1_SKIP_CODE_CHECK`：跳过静态 `.text` 段自修改代码（SMC）检查，大幅降低执行开销。
+- 页内 `goto` 直跳（`scripts/enable_block_step.py`）：将所有页内 `jcc`/`jmp`/`call` 改写为直接 `goto L_<pc>`，跨页跳转直接 `return ++n`，配合 `Memory` 1 级扁平页指针表（`fast_r_`/`fast_w_`）实现全场景锁 60 FPS。
 - 内存布局：`WA1.exe` 映射到 `0x00400000 .. 0x10700000`（含 BSS 约 260MB），Guest 栈安全放置在 `0x20000000`。
 
 ---
@@ -114,7 +115,7 @@ input/WA1.exe (32-bit PE32, gitignored)
 | :--- | :--- | :--- |
 | `0x004AA880` | 常开 | `CThreadManager::GetCurrent()`（消除 120 万次 `GetCurrentThreadId` 调用） |
 | `0x004AA740`, `0x004AA760`, `0x004AA780` | 常开 | `Lock` / `TryLock` / `Unlock`（消除 250 万次 CriticalSection API 调用） |
-| `0x0048D080`, `0x0048E380`, `0x0048E3A0` | bit 5 (`32`) | `CMutex::Unlock` 无竞争快路径与条件锁封装 |
+| `0x0048D080`, `0x0048D170`, `0x0048E380`, `0x0048E3A0`, `0x0048E3F0`, `0x0048E430` | bit 5 (`32`) | `CMutex::Lock`/`Unlock` 及 `LockWrapper`/`UnlockWrapper` 无竞争原生快路径与条件锁封装 |
 
 ### D. 音频解码与混音（5 个地址）
 | 地址 | 作用 |

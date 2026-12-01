@@ -553,9 +553,9 @@ static bool wa1_step(wr::Cpu& cpu, wr::Memory& mem, std::uint64_t& budget) {
         cpu.eip = ret;
         return true;
     }
-    // Native ARM64 fast path #17: 0x0048d080 CMutex::Unlock uncontended fast path (99.99% of unlocks)
-    if (__builtin_expect((hook_mask & 32u) && cpu.eip == 0x0048d080u, 0)) {
-        const wr::U32 mtx = cpu.r[wr::ECX];
+    // Native ARM64 fast path #17: 0x0048d080 CMutex::Unlock & 0x0048e430 UnlockWrapper uncontended fast path (99.99% of unlocks)
+    if (__builtin_expect((hook_mask & 32u) && (cpu.eip == 0x0048d080u || cpu.eip == 0x0048e430u), 0)) {
+        const wr::U32 mtx = (cpu.eip == 0x0048e430u) ? (cpu.r[wr::ECX] + 4u) : cpu.r[wr::ECX];
         const wr::U32 ref = mem.load(mtx + 8u, 32);
         if (ref > 1u) {
             mem.store(mtx + 8u, ref - 1u, 32);
@@ -567,6 +567,35 @@ static bool wa1_step(wr::Cpu& cpu, wr::Memory& mem, std::uint64_t& budget) {
         if (ref == 1u && mem.load(mtx + 0x0cu, 32) == 0u) {
             mem.store(mtx + 0x10u, 0xFFFFFFFFu, 32);
             mem.store(mtx + 8u, 0u, 32);
+            const wr::U32 esp = cpu.r[wr::ESP];
+            cpu.eip = mem.load(esp, 32);
+            cpu.r[wr::ESP] = esp + 4u;
+            return true;
+        }
+    }
+    // Native ARM64 fast path #17b: 0x0048e3f0 LockWrapper & 0x0048d170 CMutex::Lock uncontended fast path (#1 hotspot on Yuki & Save/Load)
+    if (__builtin_expect((hook_mask & 32u) && (cpu.eip == 0x0048e3f0u || cpu.eip == 0x0048d170u), 0)) {
+        const wr::U32 mtx = (cpu.eip == 0x0048e3f0u) ? (cpu.r[wr::ECX] + 4u) : cpu.r[wr::ECX];
+        if (mem.load(mtx + 8u, 32) == 0u) {
+            wr::U32 owner = 0u;
+            const wr::U32 tm = mem.load(0x10661a2cu, 32);
+            if (tm) {
+                const wr::U32 cur_tid = cpu.fs_valid ? mem.load(cpu.fs_base + 0x24u, 32) : 1u;
+                for (wr::U32 off = 8u; off < 0x28u && !owner; off += 4u) {
+                    wr::U32 node = mem.load(tm + off, 32);
+                    while (node) {
+                        const wr::U32 ptr = mem.load(node + 0xb8u, 32);
+                        if (ptr && mem.load(ptr, 32) == cur_tid) {
+                            owner = mem.load(node + 0xecu, 32);
+                            break;
+                        }
+                        node = mem.load(node + 0xc4u, 32);
+                    }
+                }
+            }
+            mem.store(mtx + 8u, 1u, 32);
+            mem.store(mtx + 16u, owner, 32);
+            cpu.r[wr::EAX] &= ~0xFFu;
             const wr::U32 esp = cpu.r[wr::ESP];
             cpu.eip = mem.load(esp, 32);
             cpu.r[wr::ESP] = esp + 4u;

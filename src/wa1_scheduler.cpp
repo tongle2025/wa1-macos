@@ -81,6 +81,7 @@ struct Scheduler {
 
     std::map<U32, std::shared_ptr<EventObj>> events;
     std::map<U32, std::shared_ptr<GuestThread>> threads;
+    std::vector<std::shared_ptr<GuestThread>> ready_buf;
     std::shared_ptr<GuestThread> active;
     bool in_poll{false};
     std::uint64_t sleep_ns_accum{0};
@@ -185,18 +186,21 @@ struct Scheduler {
     void poll_once() {
         if (in_poll || threads.empty() || p.exited()) return;
         const auto now = now_ns();
-        std::vector<std::shared_ptr<GuestThread>> ready;
+        ready_buf.clear();
         for (auto& [h, t] : threads) {
-            if (runnable(*t, now)) ready.push_back(t);
+            if (runnable(*t, now)) ready_buf.push_back(t);
         }
-        if (ready.empty()) {
-            // Sleep until the earliest wake/timer deadline (capped at 2ms)
-            std::uint64_t next_due = now + 2'000'000ull;
+        if (ready_buf.empty()) {
+            // Sleep until the earliest wake/timer deadline (capped at 4ms to halve idle wakeups & power)
+            std::uint64_t next_due = now + 4'000'000ull;
             for (auto& [eh, ev] : events) {
                 if (ev->is_timer && ev->timer_due && ev->timer_due < next_due) next_due = ev->timer_due;
             }
             for (auto& [h, t] : threads) {
-                if (!t->done && !t->suspended && t->wake_ns && t->wake_ns < next_due) next_due = t->wake_ns;
+                if (!t->done && !t->suspended) {
+                    if (t->wake_ns && t->wake_ns < next_due) next_due = t->wake_ns;
+                    if (t->waiting_event && t->wait_deadline && t->wait_deadline < next_due) next_due = t->wait_deadline;
+                }
             }
             if (next_due > now) {
                 const auto s0 = now_ns();
@@ -206,9 +210,9 @@ struct Scheduler {
             audio_pump(p);
             const auto now2 = now_ns();
             for (auto& [h, t] : threads) {
-                if (runnable(*t, now2)) ready.push_back(t);
+                if (runnable(*t, now2)) ready_buf.push_back(t);
             }
-            if (ready.empty()) return;
+            if (ready_buf.empty()) return;
         }
 
         in_poll = true;
@@ -229,7 +233,7 @@ struct Scheduler {
         };
 
         try {
-            for (auto& t : ready) {
+            for (auto& t : ready_buf) {
                 if (p.exited()) break;
                 active = t;
                 p.cpu = t->cpu;
@@ -459,6 +463,8 @@ void install_scheduler(wr::Process& process, U32 peb_addr, U32 tls_template_addr
     process.certify_leaf_api("KERNEL32.dll", "SetEvent");
     process.certify_leaf_api("KERNEL32.dll", "ResetEvent");
     process.certify_leaf_api("KERNEL32.dll", "SetThreadPriority");
+    process.certify_leaf_api("KERNEL32.dll", "GetTickCount");
+    process.certify_leaf_api("USER32.dll", "GetAsyncKeyState");
     process.certify_leaf_api("WINMM.dll", "timeGetTime");
     k32("Sleep", 1, [sched](wr::Process& q) {
         const U32 ms = arg(q, 0);

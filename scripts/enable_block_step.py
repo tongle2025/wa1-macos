@@ -13,10 +13,11 @@ GEN_DIR = Path(__file__).resolve().parent.parent / "generated" / "wa1-recomp"
 NATIVE_HOOKS = {
     0x0041C258, 0x0041D92F, 0x00421E70, 0x004222A0, 0x004222F0, 0x00422750,
     0x00422800, 0x00427E08, 0x00439D7B, 0x0045E660, 0x0045E6A4, 0x0045E72F,
-    0x0048D080, 0x0048E380, 0x0048E3A0, 0x0049CFCC, 0x004A9D00, 0x004AA740,
-    0x004AA760, 0x004AA780, 0x004AA880, 0x004B21DE, 0x004B57D0, 0x004B6730,
-    0x004B6803, 0x004BC4B0, 0x004BE040, 0x004E9AFC, 0x004EB620, 0x004EB780,
-    0x004ED290, 0x0050A97E, 0x0050DCB0, 0x0050EF30,
+    0x0048D080, 0x0048D170, 0x0048E380, 0x0048E3A0, 0x0048E3F0, 0x0048E430,
+    0x0049CFCC, 0x004A9D00, 0x004AA740, 0x004AA760, 0x004AA780, 0x004AA880,
+    0x004B21DE, 0x004B57D0, 0x004B6730, 0x004B6803, 0x004BC4B0, 0x004BE040,
+    0x004E9AFC, 0x004EB620, 0x004EB780, 0x004ED290, 0x0050A97E, 0x0050DCB0,
+    0x0050EF30,
 }
 
 CASE_RE = re.compile(r"^case 0x([0-9a-fA-F]+)u: (?:\w+:\s*)?\{")
@@ -146,6 +147,22 @@ def transform_page(path: Path) -> int:
             else:
                 # Indirect jump / ret / etc.: keep break to re-check page & dispatch
                 clines = clines[:-1] + ["++n; break; }"]
+        else:
+            # Preserve/update any existing goto L_<hex>; labels when re-running on already-transformed pages
+            tail = clines[-1]
+            if "goto L_" in tail:
+                def _fix_goto(gm: re.Match) -> str:
+                    tpc = int(gm.group(1), 16)
+                    if tpc in valid_targets:
+                        used_labels.add(tpc)
+                        return gm.group(0)
+                    return f"s.eip=0x{tpc:x}u; return ++n;"
+                tail = re.sub(
+                    r"if \(\+\+n >= limit\) \{ s\.eip=0x([0-9a-f]+)u; return n; \} goto L_[0-9a-f]+;",
+                    _fix_goto,
+                    tail,
+                )
+                clines = clines[:-1] + [tail]
         rewritten.append((pc, clines))
 
     out_cases = []
@@ -179,7 +196,9 @@ def transform_page(path: Path) -> int:
         f"  return block_page_{page_num}(s, m, budget, 1u) != 0;\n"
         f"}}\n"
     )
-    path.write_text(prefix + new_fn)
+    new_text = prefix + new_fn
+    if new_text != text:
+        path.write_text(new_text)
     return page_num
 
 
@@ -220,7 +239,10 @@ def write_dispatch(pages: list[int]) -> None:
     lines.append("  const BlockPageFn fn = kBlockPages[pg - kMinPage];")
     lines.append("  return fn ? (fn(s, m, budget, 1u) != 0) : false;")
     lines.append("}")
-    (GEN_DIR / "dispatch.cpp").write_text("\n".join(lines) + "\n")
+    out_text = "\n".join(lines) + "\n"
+    disp_path = GEN_DIR / "dispatch.cpp"
+    if not disp_path.exists() or disp_path.read_text() != out_text:
+        disp_path.write_text(out_text)
 
 
 def main() -> None:
